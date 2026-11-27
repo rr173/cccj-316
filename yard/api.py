@@ -10,7 +10,23 @@ from fastapi import FastAPI, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
-from . import service
+from . import booking_service, peering, service
+from .booking_models import (
+    CheckInResponse,
+    InboundCommitRequest,
+    InboundListResponse,
+    InboundReserveRequest,
+    MaintenanceCreateRequest,
+    MaintenanceListView,
+    MaintenanceView,
+    ReservationCreateRequest,
+    ReservationListView,
+    ReservationView,
+    SimpleAck,
+    TransferListResponse,
+    TransferRequest,
+    TransferResponse,
+)
 from .db import Database
 from .models import (
     CapSetRequest,
@@ -42,18 +58,32 @@ from .models import (
 _APP_FACTORY_LOCK = threading.Lock()
 
 
-def create_app(db_path: str = "yard.db", *, default_cap_w: int = 1_000_000) -> FastAPI:
+def create_app(
+    db_path: str = "yard.db",
+    *,
+    default_cap_w: int = 1_000_000,
+    station_id: str = "yard",
+    peers: Optional[dict[str, str]] = None,
+) -> FastAPI:
     """Build the application bound to ``db_path``.
 
     Kept as a factory so tests (and multiple yards) can each get an isolated
-    database.  ``app`` below is the default instance for ``uvicorn``.
+    database.  ``station_id`` names this independent yard instance and
+    ``peers`` maps the other station's name to its HTTP base URL; the two
+    yards never share a database and coordinate only over HTTP.
     """
     with _APP_FACTORY_LOCK:
-        return _build_app(db_path, default_cap_w)
+        return _build_app(db_path, default_cap_w, station_id, peers)
 
 
-def _build_app(db_path: str, default_cap_w: int) -> FastAPI:
+def _build_app(
+    db_path: str,
+    default_cap_w: int,
+    station_id: str,
+    peers: Optional[dict[str, str]],
+) -> FastAPI:
     database = Database(db_path, default_cap_w=default_cap_w)
+    registry = peering.StationRegistry(station_id, peers)
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
@@ -271,6 +301,185 @@ def _build_app(db_path: str, default_cap_w: int) -> FastAPI:
     def list_events(limit: Annotated[int, Query(ge=1, le=1000)] = 100) -> dict:
         with database.read() as conn:
             return service.list_events(conn, limit)
+
+    # -- reservations ----------------------------------------------------
+
+    @app.post(
+        "/api/reservations",
+        response_model=ReservationView,
+        status_code=201,
+        tags=["reservations"],
+    )
+    def create_reservation(body: ReservationCreateRequest) -> dict:
+        """Book a virtual pile for an integer-minute half-open window.
+
+        The window must not overlap an active reservation, a reserved inbound
+        transfer hold or a maintenance block on the same pile.  That same rule
+        applies to maintenance blocks registered later.
+        """
+        with database.transaction() as conn:
+            return booking_service.create_reservation(
+                conn, body.pile_id, body.customer, body.start_min, body.end_min
+            )
+
+    @app.get("/api/reservations", response_model=ReservationListView, tags=["reservations"])
+    def list_reservations(
+        pile_id: Annotated[Optional[int], Query(gt=0)] = None,
+        status: Annotated[
+            Optional[str], Query(pattern="^(booked|checked_in|moved_away)$")
+        ] = None,
+    ) -> dict:
+        with database.read() as conn:
+            return booking_service.list_reservations(conn, pile_id, status)
+
+    @app.get(
+        "/api/reservations/{reservation_id}",
+        response_model=ReservationView,
+        tags=["reservations"],
+    )
+    def get_reservation(reservation_id: int) -> dict:
+        with database.read() as conn:
+            return booking_service.get_reservation(conn, reservation_id)
+
+    @app.post(
+        "/api/reservations/{reservation_id}/check-in",
+        response_model=CheckInResponse,
+        tags=["reservations"],
+    )
+    def check_in(reservation_id: int) -> dict:
+        """Redeem a local reservation once.
+
+        Booking核销 only: it adds no dispatch/equipment behaviour.  A
+        checked-in reservation keeps occupying its slot until the window ends,
+        can never be transferred, and cannot be checked in twice.
+        """
+        with database.transaction() as conn:
+            return booking_service.check_in(conn, reservation_id)
+
+    # -- maintenance -----------------------------------------------------
+
+    @app.post(
+        "/api/maintenance",
+        response_model=MaintenanceView,
+        status_code=201,
+        tags=["maintenance"],
+    )
+    def create_maintenance(body: MaintenanceCreateRequest) -> dict:
+        """Seal a pile for a half-open window.
+
+        Later-registered blocks obey the same overlap rule as bookings: they
+        are refused against active reservations, transfer holds and earlier
+        blocks.
+        """
+        with database.transaction() as conn:
+            return booking_service.create_maintenance(
+                conn, body.pile_id, body.start_min, body.end_min, body.reason
+            )
+
+    @app.get("/api/maintenance", response_model=MaintenanceListView, tags=["maintenance"])
+    def list_maintenance(
+        pile_id: Annotated[Optional[int], Query(gt=0)] = None,
+    ) -> dict:
+        with database.read() as conn:
+            return booking_service.list_maintenance(conn, pile_id)
+
+    # -- cross-yard transfers (origin side) ------------------------------
+
+    @app.post(
+        "/api/transfers", response_model=TransferResponse, tags=["transfers"]
+    )
+    def create_transfer(body: TransferRequest) -> dict:
+        """Move a not-yet-checked-in reservation to the other station.
+
+        Driven by the client's idempotency ``request_id``.  Repeating the same
+        key with the same payload resumes the same saga (no double effects);
+        the same key with a different payload is rejected.  ``processing``
+        means the outcome is unknown -- both slots stay protected; only
+        ``succeeded`` / ``failed`` are terminal.  A timeout is never a
+        rejection.
+        """
+        return peering.run_transfer(database, registry, body)
+
+    @app.get("/api/transfers", response_model=TransferListResponse, tags=["transfers"])
+    def list_transfers(
+        status: Annotated[
+            Optional[str], Query(pattern="^(processing|succeeded|failed)$")
+        ] = None,
+    ) -> dict:
+        with database.read() as conn:
+            return booking_service.list_transfers(conn, status)
+
+    @app.get(
+        "/api/transfers/{request_id}", response_model=TransferResponse, tags=["transfers"]
+    )
+    def get_transfer(request_id: str) -> dict:
+        with database.read() as conn:
+            view = booking_service.get_transfer(conn, request_id)
+        return {
+            "status": view["status"],
+            "detail": f"transfer {request_id} is {view['status']}",
+            "transfer": view,
+        }
+
+    # -- cross-yard transfers (destination side, peer API) ---------------
+
+    @app.post(
+        "/api/inbound/reserve",
+        response_model=SimpleAck,
+        tags=["inbound-transfers"],
+    )
+    def inbound_reserve(body: InboundReserveRequest) -> dict:
+        """Peer endpoint: idempotently hold the destination slot."""
+        with database.transaction() as conn:
+            inbound = booking_service.reserve_inbound(conn, body)
+        return {
+            "status": "ok",
+            "detail": "destination slot held; no reservation created until commit",
+            "inbound_transfer": inbound,
+        }
+
+    @app.post(
+        "/api/inbound/commit",
+        response_model=SimpleAck,
+        tags=["inbound-transfers"],
+    )
+    def inbound_commit(body: InboundCommitRequest) -> dict:
+        """Peer endpoint: idempotently turn the hold into a reservation."""
+        with database.transaction() as conn:
+            inbound = booking_service.commit_inbound(
+                conn, body.origin_station, body.request_id
+            )
+        return {
+            "status": "ok",
+            "detail": "destination reservation created",
+            "inbound_transfer": inbound,
+        }
+
+    @app.post(
+        "/api/inbound/release",
+        response_model=SimpleAck,
+        tags=["inbound-transfers"],
+    )
+    def inbound_release(body: InboundCommitRequest) -> dict:
+        """Peer endpoint: idempotently release a hold."""
+        with database.transaction() as conn:
+            inbound = booking_service.release_inbound(
+                conn, body.origin_station, body.request_id
+            )
+        return {"status": "ok", "detail": "hold released (or already terminal)",
+                "inbound_transfer": inbound}
+
+    @app.get(
+        "/api/inbound", response_model=InboundListResponse, tags=["inbound-transfers"]
+    )
+    def list_inbound(
+        status: Annotated[
+            Optional[str],
+            Query(pattern="^(reserved|committed|released|rejected)$"),
+        ] = None,
+    ) -> dict:
+        with database.read() as conn:
+            return booking_service.list_inbound(conn, status)
 
     # Build the OpenAPI document once, here, on the creating thread.  FastAPI
     # otherwise derives request/response schemas lazily on first use, and two

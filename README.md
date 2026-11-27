@@ -13,7 +13,7 @@ FastAPI + SQLite (WAL, `BEGIN IMMEDIATE`), Python 3.11+.
 
 ```bash
 python3 -m venv .venv
-.venv/bin/pip install fastapi uvicorn httpx pytest
+.venv/bin/pip install -r requirements.txt
 .venv/bin/python -m yard serve --db yard.db --port 8000
 # docs: http://127.0.0.1:8000/docs
 ```
@@ -25,6 +25,95 @@ database is first created — restarting never resets it.
 ```bash
 .venv/bin/python -m pytest tests -q
 ```
+
+## Two independent stations and cross-yard transfer
+
+Two yards run as **separate processes with separate SQLite files** and
+coordinate only over HTTP.  Each accepts its own customers and keeps serving
+local bookings while the network is down.
+
+```bash
+# station A
+.venv/bin/python -m yard serve --station-id yard-a --db data/yard-a.db \
+    --port 8001 --peer yard-b=http://127.0.0.1:8002
+# station B (second terminal)
+.venv/bin/python -m yard serve --station-id yard-b --db data/yard-b.db \
+    --port 8002 --peer yard-a=http://127.0.0.1:8001
+```
+
+`--station-id` names the instance (also `YARD_STATION_ID`); `--peer NAME=URL`
+(also comma-separated `YARD_PEERS`) registers the other station's HTTP base
+URL.  A transfer names the destination by that station name.
+
+### Reservations and maintenance
+
+All windows are integer-minute **half-open** intervals `[start_min, end_min)`;
+back-to-back windows (`a.end == b.start`) never overlap.  On one pile a window
+must not overlap any of the three active occupants, and the rule applies
+identically no matter which is registered first:
+
+1. an active reservation (`booked` or `checked_in`);
+2. a `reserved` inbound transfer hold;
+3. a maintenance block.
+
+A `moved_away` reservation keeps its audit row but occupies nothing, so the
+origin slot is immediately rebookable after a successful move.  Check-in is a
+pure booking核销: it redeems a **local** reservation at most once, adds no
+dispatch or real-arrival check, and a checked-in reservation keeps occupying
+its slot until the window ends and can never be transferred.
+
+### The transfer saga (idempotent, crash-safe, no background jobs)
+
+A fleet applies at the **origin** with a client-chosen `request_id`:
+
+```
+POST /api/transfers
+  {request_id, reservation_id, destination_station, dest_pile_id, start_min, end_min}
+```
+
+The origin drives an idempotent two-phase saga over HTTP:
+
+```
+origin processing --reserve--> destination holds the slot (no reservation yet)
+                  ---commit---> destination creates the new reservation
+origin marks succeeded and retires its own reservation (moved_away)
+```
+
+* **Idempotency key.** The same `request_id` with the same payload resumes the
+  same saga and never applies anything twice.  The same key with *different*
+  content is rejected (`transfer_request_conflict`).  Stale redelivered peer
+  messages cannot affect later bookings.
+* **Unknown is not rejection.** A timeout, reset, connection error or 5xx
+  means the outcome is unknown.  The move stays `processing` and **both** the
+  origin slot and any destination hold stay protected; check-in is paused and
+  the origin slot cannot be handed to anyone else.  Only a definite 4xx
+  (conflict, unknown pile) fails the move and restores the origin reservation
+  and slot to full availability.
+* **Self-healing retry.** Either side may restart after a local commit but
+  before the response arrives.  Retrying the same `request_id` after recovery
+  re-runs the idempotent reserve/commit and reaches a definite result — no
+  manual database edit and no scheduled task.  At no instant can both the
+  origin and the new destination reservation be check-in-able, and the saga
+  can never produce two live reservations or redeem one booking twice.
+* **Local availability during an outage.** A blocked transfer only freezes its
+  own reservation; unrelated local bookings, maintenance and the power
+  dispatch business on both yards keep working.
+
+Query the client-visible state with `GET /api/transfers/{request_id}`
+(`processing` / `succeeded` / `failed`).
+
+### End-to-end demonstration
+
+`scripts/demo_two_yards.py` launches two real servers with separate SQLite
+files and exercises the API over HTTP.  `--blackout` injects a
+response-lost-after-commit failure and shows the protected slots and the
+automatic recovery on retry, without touching any database:
+
+```bash
+.venv/bin/python scripts/demo_two_yards.py
+.venv/bin/python scripts/demo_two_yards.py --blackout
+```
+
 
 ## The model
 
@@ -109,6 +198,15 @@ that cap drops, dispatches and receipts never re-use quota.
 | GET | `/api/commands` · `/api/commands/{id}` | command history |
 | POST | `/api/commands/{id}/receipt` | manual receipt |
 | GET | `/api/receipts` | receipt audit trail |
+| POST | `/api/reservations` | book a pile for a half-open window |
+| GET | `/api/reservations` · `/api/reservations/{id}` | list/inspect bookings |
+| POST | `/api/reservations/{id}/check-in` | redeem a local booking once |
+| POST | `/api/maintenance` | seal a pile for a half-open window |
+| GET | `/api/maintenance` | list maintenance blocks |
+| POST | `/api/transfers` | request/resume an idempotent cross-yard move |
+| GET | `/api/transfers` · `/api/transfers/{request_id}` | move status |
+| POST | `/api/inbound/reserve` · `/commit` · `/release` | peer-side idempotent saga API |
+| GET | `/api/inbound` | inspect inbound transfer holds |
 | GET | `/api/events` | operation log |
 
 Errors are uniform: `{"error": "<code>", "message": "<text>", ...context}`

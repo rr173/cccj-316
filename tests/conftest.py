@@ -122,3 +122,9 @@ class Yard:
 def yard(client) -> Yard:
     return Yard(client)
 
+
+# Cross-yard transfer fixtures live in booking_harness (they start two real
+# loopback servers); register the fixture here so the transfer/restart tests
+# can request it by name without importing pytest machinery themselves.
+from booking_harness import two_yards  # noqa: E402
+

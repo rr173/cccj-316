@@ -24,7 +24,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 
 def _is_memory(path: str) -> bool:
@@ -115,6 +115,125 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
     """,
     """
     CREATE INDEX IF NOT EXISTS ix_events_at ON events(at)
+    """,
+    # ------------------------------------------------------------------
+    # Bookings, maintenance blocks and cross-yard transfers (v2)
+    #
+    # Time windows are integer-minute half-open intervals [start_min, end_min).
+    # A reservation/block only occupies its pile while it is "active".
+    # Moved-away reservations keep their audit row but become inactive, so the
+    # origin slot is free immediately.  The overlap rule is enforced in the
+    # service layer against the three active occupants of a pile: live
+    # reservations, inbound transfer holds and maintenance blocks; the partial
+    # indexes below are the storage backstop.
+    # ------------------------------------------------------------------
+    """
+    CREATE TABLE IF NOT EXISTS reservations (
+        id           INTEGER PRIMARY KEY AUTOINCREMENT,
+        pile_id      INTEGER NOT NULL REFERENCES piles(id) ON DELETE RESTRICT,
+        customer     TEXT NOT NULL,
+        start_min    INTEGER NOT NULL,
+        end_min      INTEGER NOT NULL,
+        status       TEXT NOT NULL
+                     CHECK (status IN ('booked', 'checked_in', 'moved_away')),
+        checked_in_at TEXT,
+        -- Set when the reservation has been handed away by a transfer.
+        moved_request_id TEXT,
+        created_at   TEXT NOT NULL,
+        CHECK (end_min > start_min),
+        CHECK (status = 'checked_in' OR checked_in_at IS NULL),
+        CHECK (status = 'moved_away' OR moved_request_id IS NULL)
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS ix_reservations_pile_window
+        ON reservations(pile_id, start_min, end_min)
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS maintenance_blocks (
+        id           INTEGER PRIMARY KEY AUTOINCREMENT,
+        pile_id      INTEGER NOT NULL REFERENCES piles(id) ON DELETE RESTRICT,
+        start_min    INTEGER NOT NULL,
+        end_min      INTEGER NOT NULL,
+        reason       TEXT NOT NULL,
+        created_at   TEXT NOT NULL,
+        CHECK (end_min > start_min)
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS ix_maintenance_pile_window
+        ON maintenance_blocks(pile_id, start_min, end_min)
+    """,
+    # Origin-side saga record.  request_id is the client's idempotency key and
+    # content_hash pins the exact payload that key belongs to.
+    """
+    CREATE TABLE IF NOT EXISTS transfers (
+        id                    INTEGER PRIMARY KEY AUTOINCREMENT,
+        request_id            TEXT NOT NULL UNIQUE,
+        content_hash          TEXT NOT NULL,
+        reservation_id        INTEGER NOT NULL REFERENCES reservations(id) ON DELETE RESTRICT,
+        destination_station   TEXT NOT NULL,
+        dest_pile_id          INTEGER NOT NULL,
+        start_min             INTEGER NOT NULL,
+        end_min               INTEGER NOT NULL,
+        status                TEXT NOT NULL
+                              CHECK (status IN ('processing', 'succeeded', 'failed')),
+        inbound_transfer_id   TEXT,
+        -- The new reservation lives in the *destination* station's database,
+        -- so this is deliberately NOT a local foreign key.
+        new_reservation_id    INTEGER,
+        failure_code          TEXT,
+        failure_message       TEXT,
+        created_at            TEXT NOT NULL,
+        updated_at            TEXT NOT NULL,
+        CHECK (end_min > start_min),
+        CHECK ((status = 'failed') = (failure_code IS NOT NULL)),
+        CHECK (status <> 'succeeded' OR new_reservation_id IS NOT NULL)
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS ix_transfers_reservation ON transfers(reservation_id)
+    """,
+    # At most one in-flight transfer per reservation, so two transfers cannot
+    # double-redeem one booking and transfer-vs-checkin races serialize.
+    """
+    CREATE UNIQUE INDEX IF NOT EXISTS ux_transfers_active_reservation
+        ON transfers(reservation_id) WHERE status = 'processing'
+    """,
+    # Destination-side saga record.  Keyed by (origin_station, request_id),
+    # the origin's globally unique idempotency key namespaced by station.
+    """
+    CREATE TABLE IF NOT EXISTS inbound_transfers (
+        id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+        inbound_transfer_id TEXT NOT NULL UNIQUE,
+        origin_station     TEXT NOT NULL,
+        request_id         TEXT NOT NULL,
+        content_hash       TEXT NOT NULL,
+        origin_reservation_id INTEGER NOT NULL,
+        dest_pile_id       INTEGER NOT NULL REFERENCES piles(id) ON DELETE RESTRICT,
+        start_min          INTEGER NOT NULL,
+        end_min            INTEGER NOT NULL,
+        customer           TEXT NOT NULL,
+        status             TEXT NOT NULL
+                           CHECK (status IN ('reserved', 'committed', 'released', 'rejected')),
+        new_reservation_id INTEGER REFERENCES reservations(id) ON DELETE RESTRICT,
+        detail             TEXT NOT NULL,
+        created_at         TEXT NOT NULL,
+        updated_at         TEXT NOT NULL,
+        UNIQUE (origin_station, request_id),
+        CHECK (end_min > start_min),
+        CHECK ((status = 'committed') = (new_reservation_id IS NOT NULL))
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS ix_inbound_pile_window
+        ON inbound_transfers(dest_pile_id, start_min, end_min)
+    """,
+    # Only a 'reserved' hold occupies the destination pile; committed rows have
+    # become real reservations and released/rejected rows hold nothing.
+    """
+    CREATE UNIQUE INDEX IF NOT EXISTS ux_inbound_active
+        ON inbound_transfers(origin_station, request_id) WHERE status = 'reserved'
     """,
 )
 
@@ -208,6 +327,14 @@ class Database:
             conn.execute("PRAGMA synchronous = NORMAL")
             conn.execute("BEGIN IMMEDIATE")
             try:
+                prior = conn.execute("PRAGMA user_version").fetchone()[0]
+                if prior > SCHEMA_VERSION:
+                    raise RuntimeError(
+                        f"database {self.path!r} has schema version {prior}; "
+                        f"this build only supports up to {SCHEMA_VERSION}"
+                    )
+                # CREATE TABLE/INDEX IF NOT EXISTS makes this a safe additive
+                # upgrade from any older supported version (0 = brand-new file).
                 for statement in SCHEMA_STATEMENTS:
                     conn.execute(statement)
                 seeded = conn.execute(
@@ -233,7 +360,7 @@ class Database:
             version = conn.execute("PRAGMA user_version").fetchone()[0]
         finally:
             conn.close()
-        if version not in (0, SCHEMA_VERSION):
+        if version != SCHEMA_VERSION:
             raise RuntimeError(
                 f"database {self.path!r} has schema version {version}; "
                 f"this build expects {SCHEMA_VERSION}"
