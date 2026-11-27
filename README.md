@@ -115,6 +115,93 @@ automatic recovery on retry, without touching any database:
 ```
 
 
+## Fleet prepaid energy (local Wh ledger)
+
+A fleet can prepay energy in whole **watt-hours (Wh)** onto a customer account
+and charge against it through a *prepaid session*.  This is purely local
+bookkeeping over the same virtual piles — **no real meter, charger or payment
+channel is involved** — and it is opt-in per pile.  Piles that are never
+enabled keep the original dispatch flow unchanged; bookings, maintenance,
+transfers and the whole-yard power cap are unaffected.
+
+### Enablement and the lifecycle
+
+1. **Enable a pile** (`POST /api/piles/{id}/prepaid`).  Allowed only while the
+   pile's confirmed power is zero and it has no outstanding command.  The flag
+   is durable and shown on every pile view as `prepaid_enabled`.
+2. **Top up** (`POST /api/prepaid/topups`) a fleet customer account with a
+   positive integer Wh amount.
+3. **Open a session** (`POST /api/piles/{id}/prepaid/sessions`) naming a
+   **checked-in** local reservation, a positive integer `authorized_wh` and the
+   non-negative cumulative start reading of the pile's virtual meter.  It uses
+   the reservation's customer account and the vehicle already connected to the
+   pile.  Opening also requires the pile to be electrically idle, and succeeds
+   only when the account's available Wh cover the authorization.  Each
+   reservation opens at most one session and each pile has at most one
+   unsettled (open) session.
+4. **Report readings** (`POST /api/prepaid/sessions/{id}/readings`).  Cumulative
+   readings are integers and may never go backwards.  A reading at or beyond the
+   authorization is still recorded — it captures the real usage — but
+   afterwards positive-power commands are refused.
+5. **Dispatch power**.  On an enabled pile a **positive-power** command must
+   name the pile's current open session (`session_id` in the command body) and
+   is refused once `last_reading − start_reading` has reached or passed the
+   authorization.  **Zero-power commands always work and never need a session**,
+   which is how the pile is brought down.  All existing cap and one-command
+   rules still apply on top of this gate.
+6. **Settle** (`POST /api/prepaid/sessions/{id}/settle`) with a final reading no
+   lower than the last accepted reading (the start reading when none was
+   reported).  The pile must confirm zero power and hold no outstanding command
+   first — issuing a zero command is not the same as being at zero.  The
+   authorization is released and the full measured consumption is booked in the
+   same transaction; over-usage is **never truncated**, it becomes a debt.
+7. **Correct** (`POST /api/prepaid/sessions/{id}/corrections`) a settled reading
+   by adding a new settlement *version*.  A correction cannot go below the
+   floor captured at close-out, only the consumption difference returns to the
+   fleet, and the original settlement plus every reading are retained.  Already
+   given authorizations and later sessions are untouched.
+
+### The account ledger
+
+All account figures are *derived* from ledger rows, so they are identical after
+a restart:
+
+| field | meaning |
+| --- | --- |
+| `topup_wh` | cumulative Wh ever deposited |
+| `consumed_wh` | Wh booked by the **latest** settlement version of each session |
+| `reserved_wh` | sum of authorizations held by the account's open sessions |
+| `available_wh` | `topup_wh − consumed_wh − reserved_wh`; may be negative |
+| `debt_wh` | `max(0, consumed_wh − topup_wh)`; a deposit clears this first |
+
+A session's authorization is held out of `available_wh` until it settles, so
+the same fleet opening sessions on several piles can never double-spend one
+balance.  While `available_wh` is negative (debt) or simply too small, no new
+session can open; a top-up first covers the debt.
+
+### Idempotency and concurrency
+
+Top-ups, session opens, readings, settlements and corrections all accept a
+client `request_id`.  A successful request re-sent verbatim returns the stored
+response with `replayed: true` and applies nothing twice; the same key with
+different content (or a correction key reused against a superseded version) is
+rejected with `prepaid_request_conflict`.  Keys are shared across operation
+types.  Requests without an id are simply not deduplicated.  Every mutation
+runs in one `BEGIN IMMEDIATE` transaction, so the balance read-check-write
+cycle is serialised across threads and processes, and all state survives a
+restart in SQLite.
+
+### Prepaid demonstration
+
+`scripts/demo_prepaid.py` starts one local server and walks the whole
+lifecycle — enable, idempotent top-up, authorized session, the dispatch gate,
+over-usage settlement and a correction — over HTTP:
+
+```bash
+.venv/bin/python scripts/demo_prepaid.py
+```
+
+
 ## The model
 
 Per vehicle, three independent numbers, all shown in `GET /api/vehicles` and
@@ -207,6 +294,16 @@ that cap drops, dispatches and receipts never re-use quota.
 | GET | `/api/transfers` · `/api/transfers/{request_id}` | move status |
 | POST | `/api/inbound/reserve` · `/commit` · `/release` | peer-side idempotent saga API |
 | GET | `/api/inbound` | inspect inbound transfer holds |
+| POST | `/api/piles/{id}/prepaid` | enable fleet prepaid management on an idle pile |
+| POST | `/api/prepaid/topups` | deposit Wh onto a fleet account (idempotent) |
+| GET | `/api/prepaid/accounts` · `/api/prepaid/accounts/by-customer/{customer}` | account balances |
+| POST | `/api/piles/{id}/prepaid/sessions` | open an authorized prepaid session (idempotent) |
+| GET | `/api/prepaid/sessions` · `/api/prepaid/sessions/{id}` | list/inspect sessions |
+| POST | `/api/prepaid/sessions/{id}/readings` | record a monotonic virtual meter reading |
+| GET | `/api/prepaid/sessions/{id}/readings` | reading audit trail |
+| POST | `/api/prepaid/sessions/{id}/settle` | settle against the final meter reading |
+| POST | `/api/prepaid/sessions/{id}/corrections` | add a settlement correction version |
+| GET | `/api/prepaid/sessions/{id}/settlements` | settlement versions (original + corrections) |
 | GET | `/api/events` | operation log |
 
 Errors are uniform: `{"error": "<code>", "message": "<text>", ...context}`

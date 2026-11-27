@@ -117,6 +117,97 @@ class Yard:
         assert r.status_code == 200, r.text
         return r.json()["commands"]
 
+    # -- prepaid ---------------------------------------------------------
+
+    def enable_prepaid(self, pile_id: int):
+        return self.client.post(f"/api/piles/{pile_id}/prepaid", json={})
+
+    def topup(self, customer: str, amount_wh: int, request_id: str | None = None):
+        body: dict = {"customer": customer, "amount_wh": amount_wh}
+        if request_id is not None:
+            body["request_id"] = request_id
+        return self.client.post("/api/prepaid/topups", json=body)
+
+    def account(self, customer: str) -> dict:
+        r = self.client.get(f"/api/prepaid/accounts/by-customer/{customer}")
+        assert r.status_code == 200, r.text
+        return r.json()
+
+    def book_checkin(self, pile_id: int, customer: str = "fleet-1",
+                     start: int = 0, end: int = 60) -> dict:
+        r = self.client.post(
+            "/api/reservations",
+            json={"pile_id": pile_id, "customer": customer,
+                  "start_min": start, "end_min": end},
+        )
+        assert r.status_code == 201, r.text
+        reservation = r.json()
+        ci = self.client.post(f"/api/reservations/{reservation['id']}/check-in")
+        assert ci.status_code == 200, ci.text
+        return reservation
+
+    def open_session(self, pile_id: int, reservation_id: int, authorized_wh: int,
+                     start_reading_wh: int, request_id: str | None = None):
+        body: dict = {
+            "reservation_id": reservation_id,
+            "authorized_wh": authorized_wh,
+            "start_reading_wh": start_reading_wh,
+        }
+        if request_id is not None:
+            body["request_id"] = request_id
+        return self.client.post(
+            f"/api/piles/{pile_id}/prepaid/sessions", json=body
+        )
+
+    def reading(self, session_id: int, reading_wh: int, request_id: str | None = None):
+        body: dict = {"reading_wh": reading_wh}
+        if request_id is not None:
+            body["request_id"] = request_id
+        return self.client.post(
+            f"/api/prepaid/sessions/{session_id}/readings", json=body
+        )
+
+    def settle(self, session_id: int, end_reading_wh: int, request_id: str | None = None):
+        body: dict = {"end_reading_wh": end_reading_wh}
+        if request_id is not None:
+            body["request_id"] = request_id
+        return self.client.post(
+            f"/api/prepaid/sessions/{session_id}/settle", json=body
+        )
+
+    def correct(self, session_id: int, version: int, end_reading_wh: int,
+                request_id: str | None = None):
+        body: dict = {"version": version, "end_reading_wh": end_reading_wh}
+        if request_id is not None:
+            body["request_id"] = request_id
+        return self.client.post(
+            f"/api/prepaid/sessions/{session_id}/corrections", json=body
+        )
+
+    def session(self, session_id: int) -> dict:
+        r = self.client.get(f"/api/prepaid/sessions/{session_id}")
+        assert r.status_code == 200, r.text
+        return r.json()
+
+    def settlements(self, session_id: int) -> list[dict]:
+        r = self.client.get(f"/api/prepaid/sessions/{session_id}/settlements")
+        assert r.status_code == 200, r.text
+        return r.json()["settlements"]
+
+    def send_with_session(self, pile_id: int, session_id: int):
+        return self.client.post(
+            f"/api/piles/{pile_id}/commands", json={"session_id": session_id}
+        )
+
+    def confirm_zero(self, pile_id: int) -> None:
+        """Bring a prepaid pile electrically to zero: target 0, dispatch, confirm."""
+        vehicle_id = self.pile_view(pile_id)["vehicle_id"]
+        assert self.set_target(vehicle_id, 0).status_code == 200
+        sent = self.client.post(f"/api/piles/{pile_id}/commands", json={})
+        assert sent.status_code == 201, sent.text
+        ok = self.receipt(sent.json()["command"]["id"], "success", 0)
+        assert ok.status_code == 200, ok.text
+
 
 @pytest.fixture()
 def yard(client) -> Yard:

@@ -100,6 +100,9 @@ class PileCreateRequest(BaseModel):
 class PileView(BaseModel):
     id: int
     label: str
+    prepaid_enabled: bool = Field(
+        description="Whether the operator has enabled fleet prepaid energy management on this pile"
+    )
     vehicle_id: Optional[int]
     vehicle_label: Optional[str]
     target_w: Optional[int] = Field(description="Desired target of the connected vehicle")
@@ -258,6 +261,12 @@ class SendCommandRequest(BaseModel):
         default=None,
         description="Optional optimistic check: reject with 409 if the desired target "
         "has changed since the operator looked at it.",
+    )
+    session_id: Optional[PositiveId] = Field(
+        default=None,
+        description="Required for a positive-power command on a prepaid-managed pile: the "
+        "pile's currently open prepaid session.  Ignored on piles without prepaid management; "
+        "zero-power commands never need it.",
     )
 
 

@@ -10,7 +10,7 @@ from fastapi import FastAPI, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
-from . import booking_service, peering, service
+from . import booking_service, peering, prepaid_service, service
 from .booking_models import (
     CheckInResponse,
     InboundCommitRequest,
@@ -26,6 +26,25 @@ from .booking_models import (
     TransferListResponse,
     TransferRequest,
     TransferResponse,
+)
+from .prepaid_models import (
+    AccountListView,
+    AccountView,
+    CorrectRequest,
+    EnablePrepaidRequest,
+    OpenSessionRequest,
+    OpenSessionResponse,
+    PrepaidPileView,
+    ReadingListView,
+    ReadingRequest,
+    ReadingResponse,
+    SettlementListView,
+    SettlementResponse,
+    SettleRequest,
+    SessionListView,
+    SessionView,
+    TopupRequest,
+    TopupResponse,
 )
 from .db import Database
 from .models import (
@@ -238,9 +257,15 @@ def _build_app(
         At most one outstanding command per pile.  A dispatch is a request, not
         a change: confirmed power moves only on a success receipt.  Increasing
         commands are refused while they would take expected occupation over the
-        cap; non-increasing ones are allowed even over cap.
+        cap; non-increasing ones are allowed even over cap.  On a prepaid pile a
+        positive-power command must also name its open session.
         """
-        return _dispatch(database, pile_id, body.expected_target_w if body else None)
+        return _dispatch(
+            database,
+            pile_id,
+            body.expected_target_w if body else None,
+            body.session_id if body else None,
+        )
 
     @app.post(
         "/api/vehicles/{vehicle_id}/commands",
@@ -253,7 +278,12 @@ def _build_app(
     ) -> dict:
         with database.read() as conn:
             vehicle = service.get_vehicle(conn, vehicle_id)
-        return _dispatch(database, vehicle["pile_id"], body.expected_target_w if body else None)
+        return _dispatch(
+            database,
+            vehicle["pile_id"],
+            body.expected_target_w if body else None,
+            body.session_id if body else None,
+        )
 
     @app.get("/api/commands", response_model=CommandListView, tags=["commands"])
     def list_commands(
@@ -481,6 +511,175 @@ def _build_app(
         with database.read() as conn:
             return booking_service.list_inbound(conn, status)
 
+    # -- fleet prepaid energy --------------------------------------------
+
+    @app.post(
+        "/api/piles/{pile_id}/prepaid",
+        response_model=PrepaidPileView,
+        tags=["prepaid"],
+    )
+    def enable_prepaid(pile_id: int, body: Optional[EnablePrepaidRequest] = None) -> dict:
+        """Enable fleet prepaid energy management on one pile.
+
+        Allowed only while the pile's confirmed power is zero and it has no
+        outstanding command.  Piles never enabled keep the original dispatch
+        flow exactly as before; this is a one-way local flag with no effect on
+        bookings, transfers or the yard cap.
+        """
+        with database.transaction() as conn:
+            return prepaid_service.enable_prepaid(conn, pile_id)
+
+    @app.post(
+        "/api/prepaid/topups", response_model=TopupResponse, tags=["prepaid"]
+    )
+    def top_up(body: TopupRequest) -> dict:
+        """Deposit a positive integer Wh amount onto a fleet customer account.
+
+        A deposit first covers any outstanding debt.  ``request_id`` makes the
+        deposit idempotent: the same key with the same content never credits
+        twice; the same key with different content is rejected.
+        """
+        with database.transaction() as conn:
+            return prepaid_service.top_up(
+                conn, body.customer.strip(), body.amount_wh, body.request_id
+            )
+
+    @app.get("/api/prepaid/accounts", response_model=AccountListView, tags=["prepaid"])
+    def list_prepaid_accounts() -> dict:
+        with database.read() as conn:
+            return prepaid_service.list_accounts(conn)
+
+    @app.get(
+        "/api/prepaid/accounts/by-customer/{customer:path}",
+        response_model=AccountView,
+        tags=["prepaid"],
+    )
+    def get_prepaid_account(customer: str) -> dict:
+        with database.read() as conn:
+            return prepaid_service.get_account_by_customer(conn, customer)
+
+    @app.post(
+        "/api/piles/{pile_id}/prepaid/sessions",
+        response_model=OpenSessionResponse,
+        status_code=201,
+        tags=["prepaid"],
+    )
+    def open_prepaid_session(pile_id: int, body: OpenSessionRequest) -> dict:
+        """Open one prepaid session for a checked-in reservation on this pile.
+
+        The reservation's customer supplies the fleet account and the pile's
+        connected vehicle is used.  The authorization is reserved from the
+        account immediately and is only released at settlement, when the
+        measured consumption is booked.  Opening fails unless the pile is
+        electrically idle and the account covers the authorization.
+        """
+        with database.transaction() as conn:
+            return prepaid_service.open_session(
+                conn,
+                pile_id,
+                body.reservation_id,
+                body.authorized_wh,
+                body.start_reading_wh,
+                body.request_id,
+            )
+
+    @app.get(
+        "/api/prepaid/sessions", response_model=SessionListView, tags=["prepaid"]
+    )
+    def list_prepaid_sessions(
+        pile_id: Annotated[Optional[int], Query(gt=0)] = None,
+        status: Annotated[Optional[str], Query(pattern="^(open|settled)$")] = None,
+    ) -> dict:
+        with database.read() as conn:
+            return prepaid_service.list_sessions(
+                conn, pile_id=pile_id, status=status
+            )
+
+    @app.get(
+        "/api/prepaid/sessions/{session_id}",
+        response_model=SessionView,
+        tags=["prepaid"],
+    )
+    def get_prepaid_session(session_id: int) -> dict:
+        with database.read() as conn:
+            return prepaid_service.get_session(conn, session_id)
+
+    @app.post(
+        "/api/prepaid/sessions/{session_id}/readings",
+        response_model=ReadingResponse,
+        tags=["prepaid"],
+    )
+    def report_prepaid_reading(session_id: int, body: ReadingRequest) -> dict:
+        """Record a cumulative virtual meter reading for an open session.
+
+        Readings cannot go backwards.  A reading at or beyond the authorization
+        is still accepted: it records the actual usage, after which only
+        zero-power commands are admitted until settlement.
+        """
+        with database.transaction() as conn:
+            return prepaid_service.report_reading(
+                conn, session_id, body.reading_wh, body.request_id
+            )
+
+    @app.get(
+        "/api/prepaid/sessions/{session_id}/readings",
+        response_model=ReadingListView,
+        tags=["prepaid"],
+    )
+    def list_prepaid_readings(session_id: int) -> dict:
+        with database.read() as conn:
+            return prepaid_service.list_readings(conn, session_id)
+
+    @app.post(
+        "/api/prepaid/sessions/{session_id}/settle",
+        response_model=SettlementResponse,
+        tags=["prepaid"],
+    )
+    def settle_prepaid_session(session_id: int, body: SettleRequest) -> dict:
+        """Close an open session against a final virtual meter reading.
+
+        Requires the pile's confirmed power to be back at zero with no
+        outstanding command, and the final reading to be no lower than the last
+        accepted reading.  The reserved authorization is released and the full
+        measured consumption (never truncated) is booked to the fleet account
+        in one transaction.
+        """
+        with database.transaction() as conn:
+            return prepaid_service.settle_session(
+                conn, session_id, body.end_reading_wh, body.request_id
+            )
+
+    @app.post(
+        "/api/prepaid/sessions/{session_id}/corrections",
+        response_model=SettlementResponse,
+        tags=["prepaid"],
+    )
+    def correct_prepaid_settlement(session_id: int, body: CorrectRequest) -> dict:
+        """Add a correction version to a settled session.
+
+        The corrected reading may not be below the settlement floor captured at
+        the original close-out.  Only the consumption difference flows back to
+        the fleet account; the original settlement and every reading remain on
+        record, and later sessions or authorizations are not changed.
+        """
+        with database.transaction() as conn:
+            return prepaid_service.correct_settlement(
+                conn,
+                session_id,
+                body.version,
+                body.end_reading_wh,
+                body.request_id,
+            )
+
+    @app.get(
+        "/api/prepaid/sessions/{session_id}/settlements",
+        response_model=SettlementListView,
+        tags=["prepaid"],
+    )
+    def list_prepaid_settlements(session_id: int) -> dict:
+        with database.read() as conn:
+            return prepaid_service.list_settlements(conn, session_id)
+
     # Build the OpenAPI document once, here, on the creating thread.  FastAPI
     # otherwise derives request/response schemas lazily on first use, and two
     # concurrent first requests can race inside pydantic's schema builder.
@@ -489,9 +688,14 @@ def _build_app(
     return app
 
 
-def _dispatch(database: Database, pile_id: int, expected_target_w: Optional[int]) -> dict:
+def _dispatch(
+    database: Database,
+    pile_id: int,
+    expected_target_w: Optional[int],
+    session_id: Optional[int] = None,
+) -> dict:
     with database.transaction() as conn:
-        return service.dispatch(conn, pile_id, expected_target_w)
+        return service.dispatch(conn, pile_id, expected_target_w, session_id)
 
 
 app = create_app()

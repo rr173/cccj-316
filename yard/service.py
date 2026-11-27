@@ -202,7 +202,9 @@ def build_snapshot(conn) -> dict[str, Any]:
     }
 
     vehicles_by_pile = {v["pile_id"]: v for v in vehicles}
-    pile_rows = conn.execute("SELECT id, label, created_at FROM piles ORDER BY id").fetchall()
+    pile_rows = conn.execute(
+        "SELECT id, label, prepaid_enabled, created_at FROM piles ORDER BY id"
+    ).fetchall()
     piles: list[dict[str, Any]] = []
     for pile in pile_rows:
         vehicle = vehicles_by_pile.get(pile["id"])
@@ -211,6 +213,7 @@ def build_snapshot(conn) -> dict[str, Any]:
                 {
                     "id": pile["id"],
                     "label": pile["label"],
+                    "prepaid_enabled": bool(pile["prepaid_enabled"]),
                     "vehicle_id": None,
                     "vehicle_label": None,
                     "target_w": None,
@@ -231,6 +234,7 @@ def build_snapshot(conn) -> dict[str, Any]:
                 {
                     "id": pile["id"],
                     "label": pile["label"],
+                    "prepaid_enabled": bool(pile["prepaid_enabled"]),
                     "vehicle_id": vehicle["id"],
                     "vehicle_label": vehicle["label"],
                     "target_w": vehicle["target_w"],
@@ -582,13 +586,23 @@ def list_commands(conn, status: Optional[str] = None) -> dict[str, Any]:
     return {"commands": [_command_view(conn, row) for row in rows]}
 
 
-def dispatch(conn, pile_id: int, expected_target_w: Optional[int]) -> dict[str, Any]:
+def dispatch(
+    conn,
+    pile_id: int,
+    expected_target_w: Optional[int],
+    session_id: Optional[int] = None,
+) -> dict[str, Any]:
     """Send this pile's current target as a new immutable command.
 
     This never changes confirmed power.  An increasing command is refused
     unless the expected occupation, computed with in-flight upper bounds,
     still fits under the cap.  A non-increasing command is always admissible
     so a derated yard can shed load.
+
+    On a prepaid-managed pile an additional energy gate applies (see
+    :mod:`yard.prepaid_service`): a positive-power command must name the
+    pile's open session and stay inside its remaining authorization; a
+    zero-power command is always admitted so the pile can be brought down.
     """
     snapshot = build_snapshot(conn)
     state = snapshot["state"]
@@ -616,6 +630,12 @@ def dispatch(conn, pile_id: int, expected_target_w: Optional[int]) -> dict[str, 
             f"{expected_target_w} W",
             target_w=target_w,
         )
+
+    # Prepaid energy gate.  Imported lazily to keep the dispatch module free of
+    # a hard dependency direction; the gate itself is pure read-only checking.
+    from .prepaid_service import enforce_dispatch_gate
+
+    enforce_dispatch_gate(conn, pile_id, target_w, session_id)
 
     confirmed_w = vehicle["confirmed_w"]
     occupation_before_w = state["occupation_w"]

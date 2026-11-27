@@ -24,7 +24,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 
 def _is_memory(path: str) -> bool:
@@ -235,7 +235,125 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
     CREATE UNIQUE INDEX IF NOT EXISTS ux_inbound_active
         ON inbound_transfers(origin_station, request_id) WHERE status = 'reserved'
     """,
+    # ------------------------------------------------------------------
+    # Fleet prepaid energy management (v3)
+    #
+    # Energy is measured in whole watt-hours (Wh).  A fleet tops up a customer
+    # account; an open prepaid session *authorizes* (reserves) a Wh amount
+    # against the account and a later settlement *consumes* the virtual meter's
+    # measured usage.  Everything below is local bookkeeping -- no real meter or
+    # charger is involved.
+    #
+    # Ledger identity for one account at any instant:
+    #   topup_wh = consumed_wh (latest settlement version per session)
+    #            + available_wh + reserved_wh - debt_wh
+    # Over-usage and corrections may make available_wh negative; that debt must
+    # be topped up before the account can open another session.
+    # ------------------------------------------------------------------
+    """
+    CREATE TABLE IF NOT EXISTS prepaid_accounts (
+        id          INTEGER PRIMARY KEY AUTOINCREMENT,
+        customer    TEXT NOT NULL UNIQUE,
+        created_at  TEXT NOT NULL,
+        updated_at  TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS prepaid_topups (
+        id           INTEGER PRIMARY KEY AUTOINCREMENT,
+        account_id   INTEGER NOT NULL REFERENCES prepaid_accounts(id) ON DELETE RESTRICT,
+        amount_wh    INTEGER NOT NULL CHECK (amount_wh > 0),
+        request_id   TEXT UNIQUE,
+        created_at   TEXT NOT NULL
+    )
+    """,
+    # One prepaid session per reservation, and at most one unsettled session per
+    # pile.  The partial indexes below are the storage backstop to those rules.
+    """
+    CREATE TABLE IF NOT EXISTS prepaid_sessions (
+        id               INTEGER PRIMARY KEY AUTOINCREMENT,
+        pile_id          INTEGER NOT NULL REFERENCES piles(id) ON DELETE RESTRICT,
+        vehicle_id       INTEGER NOT NULL REFERENCES vehicles(id) ON DELETE RESTRICT,
+        reservation_id   INTEGER NOT NULL UNIQUE REFERENCES reservations(id) ON DELETE RESTRICT,
+        account_id       INTEGER NOT NULL REFERENCES prepaid_accounts(id) ON DELETE RESTRICT,
+        status           TEXT NOT NULL CHECK (status IN ('open', 'settled')),
+        authorized_wh    INTEGER NOT NULL CHECK (authorized_wh > 0),
+        start_reading_wh INTEGER NOT NULL CHECK (start_reading_wh >= 0),
+        last_reading_wh  INTEGER NOT NULL CHECK (last_reading_wh >= start_reading_wh),
+        created_at       TEXT NOT NULL,
+        settled_at       TEXT
+    )
+    """,
+    """
+    CREATE UNIQUE INDEX IF NOT EXISTS ux_prepaid_open_session_per_pile
+        ON prepaid_sessions(pile_id) WHERE status = 'open'
+    """,
+    # Virtual meter readings reported while a session is open.  Readings are
+    # monotonic; the table is the audit trail the settlement floor is derived
+    # from (the last accepted reading, or the start reading if none).
+    """
+    CREATE TABLE IF NOT EXISTS prepaid_readings (
+        id           INTEGER PRIMARY KEY AUTOINCREMENT,
+        session_id   INTEGER NOT NULL REFERENCES prepaid_sessions(id) ON DELETE RESTRICT,
+        reading_wh   INTEGER NOT NULL CHECK (reading_wh >= 0),
+        request_id   TEXT,
+        created_at   TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS ix_prepaid_readings_session
+        ON prepaid_readings(session_id, id)
+    """,
+    # Settlement versions.  Version 1 is the original close-out; every
+    # correction adds another immutable row with a strictly higher version.
+    # The session row itself is never rewritten by a correction, so the
+    # original settlement stays auditable and later sessions/authorizations are
+    # untouched.  consumed_wh on every row is that version's full consumption,
+    # never an incremental delta; account consumption sums the *latest* version
+    # per session.
+    """
+    CREATE TABLE IF NOT EXISTS prepaid_settlements (
+        id               INTEGER PRIMARY KEY AUTOINCREMENT,
+        session_id       INTEGER NOT NULL REFERENCES prepaid_sessions(id) ON DELETE RESTRICT,
+        version          INTEGER NOT NULL CHECK (version >= 1),
+        end_reading_wh   INTEGER NOT NULL CHECK (end_reading_wh >= 0),
+        consumed_wh      INTEGER NOT NULL CHECK (consumed_wh >= 0),
+        kind             TEXT NOT NULL CHECK (kind IN ('settlement', 'correction')),
+        request_id       TEXT,
+        created_at       TEXT NOT NULL,
+        UNIQUE (session_id, version)
+    )
+    """,
+    # Client idempotency ledger shared by every prepaid mutation that accepts a
+    # request_id.  A key pins both the operation kind and its exact content; the
+    # same key replayed verbatim returns the stored response without applying
+    # anything twice, and a key reused with different content is rejected.
+    """
+    CREATE TABLE IF NOT EXISTS prepaid_requests (
+        id           INTEGER PRIMARY KEY AUTOINCREMENT,
+        request_id   TEXT NOT NULL UNIQUE,
+        operation    TEXT NOT NULL
+                     CHECK (operation IN
+                            ('topup', 'open_session', 'report_reading',
+                             'settle', 'correction')),
+        content_hash TEXT NOT NULL,
+        response_ref TEXT NOT NULL,
+        created_at   TEXT NOT NULL
+    )
+    """,
 )
+
+# Additive, strictly ordered migrations applied to already-created databases.
+# SQLite cannot guard ALTER TABLE with IF NOT EXISTS, so column additions live
+# here as version-gated statements rather than in SCHEMA_STATEMENTS.  A
+# brand-new file builds the v2 table shape from the CREATE statements and then
+# runs every migration in order, ending on exactly the same shape as a database
+# upgraded in place; both reach user_version == SCHEMA_VERSION.
+MIGRATIONS: dict[int, tuple[str, ...]] = {
+    3: (
+        "ALTER TABLE piles ADD COLUMN prepaid_enabled INTEGER NOT NULL DEFAULT 0",
+    ),
+}
 
 
 class Database:
@@ -337,6 +455,14 @@ class Database:
                 # upgrade from any older supported version (0 = brand-new file).
                 for statement in SCHEMA_STATEMENTS:
                     conn.execute(statement)
+                # Column additions cannot use IF NOT EXISTS on SQLite, so they
+                # run as ordered, version-gated migrations.  A brand-new file
+                # (prior == 0) builds the v2 shape above and then receives every
+                # migration in order, ending on the same shape as an upgraded
+                # database.
+                for version in range(prior + 1, SCHEMA_VERSION + 1):
+                    for statement in MIGRATIONS.get(version, ()):
+                        conn.execute(statement)
                 seeded = conn.execute(
                     "SELECT 1 FROM yard_settings WHERE id = 1"
                 ).fetchone()
