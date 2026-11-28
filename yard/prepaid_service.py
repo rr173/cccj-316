@@ -41,6 +41,7 @@ from typing import Any, Optional
 
 from .booking_service import content_hash
 from .service import ApiError, _bump, _log, now_iso
+from . import workright_service
 
 # Operations recorded in the idempotency ledger.
 OP_TOPUP = "topup"
@@ -461,6 +462,7 @@ def open_session(
     authorized_wh: int,
     start_reading_wh: int,
     request_id: Optional[str],
+    self_station: Optional[str] = None,
 ) -> dict[str, Any]:
     payload = {
         "pile_id": pile_id,
@@ -530,6 +532,16 @@ def open_session(
             f"pile {pile_id} has no connected vehicle; a session uses the vehicle "
             "already attached to the pile",
             pile_id=pile_id,
+        )
+
+    # Pilot work-right gate.  Fleets without a work_rights row are not in the
+    # pilot and keep the original flow untouched.  For a pilot fleet, only the
+    # station recorded as the holder may open; while a handoff is in flight the
+    # holder is the nobody-marker, so both stations are refused -- which is
+    # exactly what makes an open-vs-handoff race have a single winner.
+    if self_station is not None:
+        workright_service.assert_can_open_session(
+            conn, reservation["customer"], self_station
         )
 
     account = _account_by_customer(conn, reservation["customer"])

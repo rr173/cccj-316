@@ -241,3 +241,87 @@ class YardInstance:
         r = self.http.get("/api/inbound")
         assert r.status_code == 200, r.text
         return r.json()["inbound_transfers"]
+
+    # -- pilot work-rights -----------------------------------------------
+
+    def enable_work_right(self, customer: str, holder: str) -> httpx.Response:
+        return self.http.post(
+            "/api/work-rights",
+            json={"customer": customer, "initial_holder_station": holder},
+        )
+
+    def work_right(self, customer: str) -> dict[str, Any]:
+        r = self.http.get(f"/api/work-rights/by-customer/{customer}")
+        assert r.status_code == 200, r.text
+        return r.json()
+
+    def work_rights(self) -> list[dict[str, Any]]:
+        r = self.http.get("/api/work-rights")
+        assert r.status_code == 200, r.text
+        return r.json()["work_rights"]
+
+    def work_handoff(
+        self, handoff_id: str, customer: str, destination: str
+    ) -> httpx.Response:
+        return self.http.post(
+            "/api/work-handoffs",
+            json={
+                "handoff_id": handoff_id,
+                "customer": customer,
+                "destination_station": destination,
+            },
+        )
+
+    def get_work_handoff(self, handoff_id: str) -> dict[str, Any]:
+        r = self.http.get(f"/api/work-handoffs/{handoff_id}")
+        assert r.status_code == 200, r.text
+        return r.json()
+
+    def inbound_work_handoffs(self) -> list[dict[str, Any]]:
+        r = self.http.get("/api/inbound/work-handoffs")
+        assert r.status_code == 200, r.text
+        return r.json()["inbound_handoffs"]
+
+    def topup(self, customer: str, amount_wh: int) -> httpx.Response:
+        return self.http.post(
+            "/api/prepaid/topups",
+            json={"customer": customer, "amount_wh": amount_wh},
+        )
+
+    def prepaid_pile(self, label: str, customer: str) -> tuple[int, int]:
+        """Create an enabled prepaid pile with a checked-in reservation."""
+        pile_id = self.pile(label)
+        r = self.http.post(
+            f"/api/piles/{pile_id}/vehicles",
+            json={"label": f"{label}-v", "min_w": 0, "max_w": 500},
+        )
+        assert r.status_code == 201, r.text
+        reservation = self.book(pile_id, 0, 60, customer)
+        ci = self.check_in(reservation["id"])
+        assert ci.status_code == 200, ci.text
+        en = self.http.post(f"/api/piles/{pile_id}/prepaid", json={})
+        assert en.status_code == 200, en.text
+        return pile_id, reservation["id"]
+
+    def open_session_raw(
+        self, pile_id: int, reservation_id: int, authorized_wh: int = 100
+    ) -> httpx.Response:
+        return self.http.post(
+            f"/api/piles/{pile_id}/prepaid/sessions",
+            json={
+                "reservation_id": reservation_id,
+                "authorized_wh": authorized_wh,
+                "start_reading_wh": 0,
+            },
+        )
+
+    def open_sessions(self, status: str = "open") -> list[dict[str, Any]]:
+        r = self.http.get("/api/prepaid/sessions", params={"status": status})
+        assert r.status_code == 200, r.text
+        return r.json()["sessions"]
+
+    def settle_session(self, session_id: int, end_reading_wh: int) -> httpx.Response:
+        return self.http.post(
+            f"/api/prepaid/sessions/{session_id}/settle",
+            json={"end_reading_wh": end_reading_wh},
+        )

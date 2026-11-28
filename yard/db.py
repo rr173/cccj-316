@@ -24,7 +24,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 
 def _is_memory(path: str) -> bool:
@@ -339,6 +339,83 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
         content_hash TEXT NOT NULL,
         response_ref TEXT NOT NULL,
         created_at   TEXT NOT NULL
+    )
+    """,
+    # ------------------------------------------------------------------
+    # Pilot fleet work-right handoff (v4)
+    #
+    # A pilot fleet has at most one on-site crew, so at most one station may
+    # OPEN a new prepaid charging session for it at any instant.  The right is
+    # a per-customer, monotonically epoch-numbered token that lives only in the
+    # local station's database; bookings, balances, accounts and session
+    # history are never migrated.  A handoff is the same crash-safe, idempotent
+    # two-phase saga shape as a reservation transfer, carried over HTTP.
+    #
+    # ``work_rights`` is the local authority record.  ``holder`` is the station
+    # currently allowed to open; during a handoff the origin flips itself to a
+    # non-holder *before* the destination becomes holder, and every row is
+    # durable, so after any crash at most one side can hold the right.  Epoch
+    # starts at 1 and increments on every successful handoff; stale peer
+    # messages carry an older epoch and are refused instead of reviving a right.
+    # ------------------------------------------------------------------
+    """
+    CREATE TABLE IF NOT EXISTS work_rights (
+        id           INTEGER PRIMARY KEY AUTOINCREMENT,
+        customer     TEXT NOT NULL UNIQUE,
+        holder_station TEXT NOT NULL,
+        epoch        INTEGER NOT NULL CHECK (epoch >= 1),
+        created_at   TEXT NOT NULL,
+        updated_at   TEXT NOT NULL
+    )
+    """,
+    # One handoff saga per customer may be in flight.  The partial unique index
+    # is the storage backstop to the service-level "no second handoff while one
+    # is processing" rule and also serializes handoff-vs-handoff attempts.
+    """
+    CREATE TABLE IF NOT EXISTS work_handoffs (
+        id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+        handoff_id          TEXT NOT NULL UNIQUE,
+        customer            TEXT NOT NULL,
+        origin_station      TEXT NOT NULL,
+        destination_station TEXT NOT NULL,
+        -- Epoch the right will have AFTER a successful handoff; created as
+        -- holder_epoch + 1 and carried in every peer message to reject stale,
+        -- redelivered requests from an older generation.
+        next_epoch          INTEGER NOT NULL CHECK (next_epoch >= 2),
+        status              TEXT NOT NULL
+                            CHECK (status IN ('processing', 'succeeded', 'failed', 'aborted')),
+        detail              TEXT NOT NULL,
+        failure_code        TEXT,
+        failure_message     TEXT,
+        created_at          TEXT NOT NULL,
+        updated_at          TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS ix_work_handoffs_customer
+        ON work_handoffs(customer, id)
+    """,
+    """
+    CREATE UNIQUE INDEX IF NOT EXISTS ux_work_handoffs_active_customer
+        ON work_handoffs(customer) WHERE status = 'processing'
+    """,
+    # Destination-side saga record, keyed by (origin_station, handoff_id) just
+    # like inbound_transfers.  A row exists only between the durable acquire
+    # (right already revoked at the origin) and the commit/abort.
+    """
+    CREATE TABLE IF NOT EXISTS inbound_work_handoffs (
+        id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+        inbound_handoff_id  TEXT NOT NULL UNIQUE,
+        origin_station      TEXT NOT NULL,
+        handoff_id          TEXT NOT NULL,
+        customer            TEXT NOT NULL,
+        next_epoch          INTEGER NOT NULL CHECK (next_epoch >= 2),
+        status              TEXT NOT NULL
+                            CHECK (status IN ('acquired', 'committed', 'aborted')),
+        detail              TEXT NOT NULL,
+        created_at          TEXT NOT NULL,
+        updated_at          TEXT NOT NULL,
+        UNIQUE (origin_station, handoff_id)
     )
     """,
 )

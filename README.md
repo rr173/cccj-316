@@ -202,6 +202,99 @@ over-usage settlement and a correction — over HTTP:
 ```
 
 
+## Pilot fleet work-right handoff (one on-site crew, two stations)
+
+A pilot fleet runs **one field crew at a time**. It may reserve, check in and
+prepay at both stations, but only one station may **open a new prepaid
+charging session** for it at any instant, even when both stations hold enough
+balance.  The *work right* is the token that names that station.  It is a
+purely local, epoch-numbered database row — bookings, prepaid accounts,
+balances and session history are **never migrated**; after a handoff the new
+holder opens sessions against its own reservations and its own balance under
+the unchanged prepaid rules.  Fleets not enrolled in the pilot keep the
+original, ungated flow exactly as before.
+
+### Enrollment and the opening gate
+
+Enablement is an agreed, out-of-band provisioning step performed on **both**
+stations before any work, with no open session in existence.  The station that
+will hold the right first seeds itself as holder; the other station enrolls
+naming that same holder (which must be this station or a configured peer).
+Re-enabling an enrolled fleet is rejected.
+
+```bash
+# on station A, the agreed initial holder
+curl -X POST "$A/api/work-rights" -H 'Content-Type: application/json' \
+  -d '{"customer":"fleet-pilot","initial_holder_station":"yard-a"}'
+# on station B, enrolling as non-holder
+curl -X POST "$B/api/work-rights" -H 'Content-Type: application/json' \
+  -d '{"customer":"fleet-pilot","initial_holder_station":"yard-a"}'
+```
+
+A prepaid session open for a pilot fleet now passes an extra gate inside its
+serialised transaction: only the recorded holder may open.  While a handoff is
+in flight the holder is a **nobody-marker**, so both stations are refused —
+which is exactly what makes an open-vs-handoff race settle on a single winner.
+An already-open session is unaffected (readings, dispatch and settlement all
+continue), and a handoff is refused while any session of the fleet is still
+open at the origin.
+
+### The handoff saga (idempotent, crash-safe, no background jobs)
+
+The duty officer at the holding station hands the right over with a
+client-chosen `handoff_id`:
+
+```
+POST /api/work-handoffs
+  {handoff_id, customer, destination_station}
+```
+
+```
+origin processing --revoke--> origin holder = nobody (durable, same tx as the saga row)
+                     --acquire--> destination records a pending handoff (holds nothing yet)
+                     --commit---> destination becomes holder at next_epoch
+origin marks succeeded and never grants itself the right again
+```
+
+* **Safety window first.** The origin revokes its own right *before* the first
+  HTTP call, in the same transaction that writes the saga row.  After a crash
+  or a lost packet at any point the two stations can therefore never both be
+  allowed to open; a lost request never lets the origin restore the right by
+  itself.  Retrying the same `handoff_id` is the only way forward.
+* **Unknown is not rejection.** A timeout, reset, connection error or 5xx
+  parks the handoff in `processing` with the right held by nobody.  Only a
+  definite 4xx rejects a step; after a post-revoke rejection the saga is
+  `aborted` and the right is restored to the origin at its unchanged epoch.
+* **Idempotent replay.** Re-sending an accepted `handoff_id` with the same
+  payload resumes the same saga and never moves the right twice; the id can
+  never be reused for different content.  Every peer message carries
+  `next_epoch`, so a stale redelivery from an older generation is refused
+  (`stale_handoff_epoch`) and cannot undo a handoff that already completed.
+* **Monotonic epochs.** The right starts at epoch 1 and increments on every
+  successful handoff; handing the right back is just another handoff.
+* **Local availability during an outage.** With no handoff in flight, the
+  station that holds the right keeps opening, settling and re-opening locally
+  while the link is down; other fleets and all reservation business on both
+  yards are unaffected.
+
+Query progress with `GET /api/work-handoffs/{handoff_id}`
+(`processing` / `succeeded` / `failed` / `aborted`) and inspect each side's
+authority with `GET /api/work-rights/by-customer/{customer}`.
+
+### Work-right demonstration
+
+`scripts/demo_workright.py` launches two real servers with separate SQLite
+files and walks enrollment, the holder-only opening gate, a full handoff, the
+no-migration balance/history guarantees and handing the right back.
+`--blackout` loses the acquire response after the destination committed and
+shows the nobody-holds-it window and recovery on the same id:
+
+```bash
+python scripts/demo_workright.py
+python scripts/demo_workright.py --blackout
+```
+
+
 ## The model
 
 Per vehicle, three independent numbers, all shown in `GET /api/vehicles` and
@@ -304,6 +397,12 @@ that cap drops, dispatches and receipts never re-use quota.
 | POST | `/api/prepaid/sessions/{id}/settle` | settle against the final meter reading |
 | POST | `/api/prepaid/sessions/{id}/corrections` | add a settlement correction version |
 | GET | `/api/prepaid/sessions/{id}/settlements` | settlement versions (original + corrections) |
+| POST | `/api/work-rights` | enroll a pilot fleet with an agreed initial holder |
+| GET | `/api/work-rights` · `/api/work-rights/by-customer/{customer}` | inspect work-right holders/epochs |
+| POST | `/api/work-handoffs` | request/resume an idempotent work-right handoff |
+| GET | `/api/work-handoffs` · `/api/work-handoffs/{handoff_id}` | handoff progress and results |
+| POST | `/api/inbound/work-handoffs/acquire` · `/commit` · `/abort` | peer-side idempotent handoff API |
+| GET | `/api/inbound/work-handoffs` | inspect inbound handoff records |
 | GET | `/api/events` | operation log |
 
 Errors are uniform: `{"error": "<code>", "message": "<text>", ...context}`

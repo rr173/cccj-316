@@ -10,7 +10,7 @@ from fastapi import FastAPI, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
-from . import booking_service, peering, prepaid_service, service
+from . import booking_service, peering, prepaid_service, service, workright_service
 from .booking_models import (
     CheckInResponse,
     InboundCommitRequest,
@@ -45,6 +45,18 @@ from .prepaid_models import (
     SessionView,
     TopupRequest,
     TopupResponse,
+)
+from .workright_models import (
+    InboundHandoffAcquireRequest,
+    InboundHandoffAck,
+    InboundHandoffDecisionRequest,
+    InboundHandoffListResponse,
+    WorkHandoffListResponse,
+    WorkHandoffRequest,
+    WorkHandoffResponse,
+    WorkRightEnableRequest,
+    WorkRightListResponse,
+    WorkRightView,
 )
 from .db import Database
 from .models import (
@@ -511,6 +523,174 @@ def _build_app(
         with database.read() as conn:
             return booking_service.list_inbound(conn, status)
 
+    # -- pilot work-right handoff ----------------------------------------
+
+    @app.post(
+        "/api/work-rights",
+        response_model=WorkRightView,
+        status_code=201,
+        tags=["work-rights"],
+    )
+    def enable_work_right(body: WorkRightEnableRequest) -> dict:
+        """Enroll a pilot fleet and seed its initial work-right holder.
+
+        Provisioning only: it creates no reservation, account or session (the
+        pilot starts with no open charging session).  The initial holder must
+        be this station; enable the pilot on both stations, first at the
+        agreed holder, then the other side picks the fleet up as non-holder.
+        Re-enabling an enrolled fleet is rejected.
+        """
+        with database.transaction() as conn:
+            return workright_service.enable_pilot(
+                conn,
+                body.customer.strip(),
+                body.initial_holder_station.strip(),
+                station_id,
+                known_stations=registry.known_station_ids(),
+            )
+
+    @app.get(
+        "/api/work-rights", response_model=WorkRightListResponse, tags=["work-rights"]
+    )
+    def list_work_rights() -> dict:
+        with database.read() as conn:
+            return workright_service.list_work_rights(conn, station_id)
+
+    @app.get(
+        "/api/work-rights/by-customer/{customer:path}",
+        response_model=WorkRightView,
+        tags=["work-rights"],
+    )
+    def get_work_right(customer: str) -> dict:
+        with database.read() as conn:
+            return workright_service.get_work_right(conn, customer, station_id)
+
+    @app.post(
+        "/api/work-handoffs",
+        response_model=WorkHandoffResponse,
+        tags=["work-rights"],
+    )
+    def create_work_handoff(body: WorkHandoffRequest) -> dict:
+        """Hand this fleet's work right to the other station with a handoff id.
+
+        Driven by the duty officer's idempotency ``handoff_id``.  Re-sending an
+        accepted id with the same payload resumes the same saga and never moves
+        the right twice; a different payload on the same id is rejected.  A
+        handoff is refused while the fleet has an unsettled prepaid session
+        here, and while another handoff of this fleet is processing.  A timeout
+        is never a rejection: the right stays with nobody until the same id is
+        retried -- neither station can open meanwhile.
+        """
+        return peering.run_work_handoff(database, registry, body)
+
+    @app.get(
+        "/api/work-handoffs", response_model=WorkHandoffListResponse, tags=["work-rights"]
+    )
+    def list_work_handoffs(
+        customer: Annotated[Optional[str], Query(min_length=1, max_length=128)] = None,
+        status: Annotated[
+            Optional[str],
+            Query(pattern="^(processing|succeeded|failed|aborted)$"),
+        ] = None,
+    ) -> dict:
+        with database.read() as conn:
+            return workright_service.list_handoffs(conn, customer=customer, status=status)
+
+    @app.get(
+        "/api/work-handoffs/{handoff_id}",
+        response_model=WorkHandoffResponse,
+        tags=["work-rights"],
+    )
+    def get_work_handoff(handoff_id: str) -> dict:
+        with database.read() as conn:
+            handoff = workright_service.get_handoff(conn, handoff_id)
+            try:
+                right = workright_service.get_work_right(
+                    conn, handoff["customer"], station_id
+                )
+            except service.ApiError as exc:
+                if exc.code != "work_right_not_enabled":
+                    raise
+                right = None
+        return {
+            "status": handoff["status"],
+            "detail": f"work handoff {handoff_id} is {handoff['status']}",
+            "handoff": handoff,
+            "work_right": right,
+        }
+
+    # -- work-right handoff (destination side, peer API) -----------------
+
+    @app.post(
+        "/api/inbound/work-handoffs/acquire",
+        response_model=InboundHandoffAck,
+        tags=["inbound-work-handoffs"],
+    )
+    def inbound_work_handoff_acquire(body: InboundHandoffAcquireRequest) -> dict:
+        """Peer endpoint: idempotently record a pending work-right handoff."""
+        with database.transaction() as conn:
+            inbound = workright_service.acquire_inbound(
+                conn,
+                body.origin_station,
+                body.handoff_id,
+                body.customer.strip(),
+                body.next_epoch,
+                station_id,
+            )
+        return {
+            "status": "ok",
+            "detail": "handoff recorded; this station does not hold the right until commit",
+            "inbound_handoff": inbound,
+        }
+
+    @app.post(
+        "/api/inbound/work-handoffs/commit",
+        response_model=InboundHandoffAck,
+        tags=["inbound-work-handoffs"],
+    )
+    def inbound_work_handoff_commit(body: InboundHandoffDecisionRequest) -> dict:
+        """Peer endpoint: idempotently take the work right at next_epoch."""
+        with database.transaction() as conn:
+            inbound = workright_service.commit_inbound(
+                conn, body.origin_station, body.handoff_id, station_id
+            )
+        return {
+            "status": "ok",
+            "detail": "work right now held by this station at the new epoch",
+            "inbound_handoff": inbound,
+        }
+
+    @app.post(
+        "/api/inbound/work-handoffs/abort",
+        response_model=InboundHandoffAck,
+        tags=["inbound-work-handoffs"],
+    )
+    def inbound_work_handoff_abort(body: InboundHandoffDecisionRequest) -> dict:
+        """Peer endpoint: idempotently discard a pending handoff without the right."""
+        with database.transaction() as conn:
+            inbound = workright_service.abort_inbound(
+                conn, body.origin_station, body.handoff_id
+            )
+        return {
+            "status": "ok",
+            "detail": "inbound handoff aborted; the right was never granted here",
+            "inbound_handoff": inbound,
+        }
+
+    @app.get(
+        "/api/inbound/work-handoffs",
+        response_model=InboundHandoffListResponse,
+        tags=["inbound-work-handoffs"],
+    )
+    def list_inbound_work_handoffs(
+        status: Annotated[
+            Optional[str],
+            Query(pattern="^(acquired|committed|aborted)$"),
+        ] = None,
+    ) -> dict:
+        with database.read() as conn:
+            return workright_service.list_inbound_handoffs(conn, status=status)
+
     # -- fleet prepaid energy --------------------------------------------
 
     @app.post(
@@ -581,6 +761,7 @@ def _build_app(
                 body.authorized_wh,
                 body.start_reading_wh,
                 body.request_id,
+                self_station=station_id,
             )
 
     @app.get(

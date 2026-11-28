@@ -34,7 +34,7 @@ from typing import Any, Optional
 
 import httpx
 
-from . import booking_service
+from . import booking_service, workright_service
 from .service import ApiError
 
 # Short, explicit timeouts.  The work itself is a single local SQLite
@@ -89,6 +89,10 @@ class StationRegistry:
                 destination_station=station_id,
             )
         return station
+
+    def known_station_ids(self) -> set[str]:
+        """This station plus every configured peer, for local validation."""
+        return {self.station_id, *self._peers.keys()}
 
 
 def _post(client: httpx.Client, path: str, payload: dict[str, Any]) -> dict:
@@ -253,3 +257,184 @@ def _best_effort_release(
 
 def _response(transfer: dict[str, Any], detail: str, *, unknown: bool = False) -> dict[str, Any]:
     return {"status": transfer["status"], "detail": detail, "transfer": transfer}
+
+
+# ---------------------------------------------------------------------------
+# Pilot work-right handoff saga
+# ---------------------------------------------------------------------------
+
+
+def _handoff_response(
+    database,
+    station_id: str,
+    handoff: dict[str, Any],
+    detail: str,
+) -> dict[str, Any]:
+    with database.read() as conn:
+        try:
+            right = workright_service.get_work_right(conn, handoff["customer"], station_id)
+        except ApiError as exc:
+            if exc.code != "work_right_not_enabled":
+                raise
+            right = None
+    return {
+        "status": handoff["status"],
+        "detail": detail,
+        "handoff": handoff,
+        "work_right": right,
+    }
+
+
+def run_work_handoff(database, registry: StationRegistry, body: Any) -> dict[str, Any]:
+    """Drive one duty-officer work-right handoff to a definite state, or park it.
+
+    Same crash-safe shape as :func:`run_transfer`: every local state change is
+    its own ``BEGIN IMMEDIATE`` transaction and the HTTP calls happen *between*
+    transactions, so a process crash can only leave durable, consistent rows.
+    The origin revokes its right before the first remote call, which makes
+    "both stations allowed to open" unreachable after any interruption.
+    """
+    station_id = registry.station_id
+
+    # Replay path first: an existing saga resumes even if the destination is
+    # momentarily unreachable, so look it up before any network call.
+    with database.transaction() as conn:
+        existing = conn.execute(
+            "SELECT * FROM work_handoffs WHERE handoff_id = ?", (body.handoff_id,)
+        ).fetchone()
+
+    if existing is not None:
+        content_matches = (
+            existing["customer"] == body.customer.strip()
+            and existing["destination_station"] == body.destination_station
+            and existing["origin_station"] == station_id
+        )
+        if not content_matches:
+            raise ApiError(
+                409,
+                "work_handoff_id_conflict",
+                f"handoff_id {body.handoff_id!r} already carries a different handoff; "
+                "retrying an idempotency key needs an identical payload",
+                handoff_id=body.handoff_id,
+            )
+        if existing["status"] != workright_service.STATUS_PROCESSING:
+            view = workright_service._handoff_view(existing)
+            return _handoff_response(
+                database,
+                station_id,
+                view,
+                f"handoff_id {body.handoff_id!r} already {existing['status']}; "
+                "idempotent replay, nothing was applied twice",
+            )
+        station = registry.get(body.destination_station)
+        handoff = workright_service._handoff_view(existing)
+    else:
+        # Resolve the destination before writing any saga row so an unknown
+        # station cannot leave a stuck processing record.
+        station = registry.get(body.destination_station)
+        with database.transaction() as conn:
+            handoff = workright_service.begin_handoff(
+                conn,
+                body.handoff_id,
+                body.customer.strip(),
+                body.destination_station,
+                station_id,
+            )
+
+    # ---- phase 1: acquire (idempotent) ----------------------------------
+    with database.transaction() as conn:
+        payload = workright_service.acquire_payload(conn, body.handoff_id)
+    try:
+        with _client_for(station) as http:
+            _post(http, "/api/inbound/work-handoffs/acquire", payload)
+    except ApiError as exc:
+        # A definite rejection at acquire means the destination never recorded
+        # the handoff.  The origin had already revoked its right, so restore it
+        # and mark the saga aborted (not failed: the right moved out and back).
+        with database.transaction() as conn:
+            view = workright_service.abort_handoff(
+                conn, body.handoff_id, f"acquire rejected: {exc.message}"
+            )
+        _best_effort_abort_handoff(database, registry, station, payload)
+        return _handoff_response(
+            database,
+            station_id,
+            view,
+            f"destination rejected the handoff at acquire: {exc.message}; the right "
+            "stays with this station",
+        )
+    except RemoteOutcomeUnknown as exc:
+        # Unknown outcome: the right stays with nobody (revoked at the origin,
+        # possibly acquired at the destination).  Neither station can open; the
+        # same handoff_id must be retried once communication recovers.
+        with database.transaction() as conn:
+            view = workright_service.get_handoff(conn, body.handoff_id)
+        return _handoff_response(
+            database,
+            station_id,
+            view,
+            f"acquire outcome unknown ({exc.reason}); neither station holds the work "
+            "right until the same handoff_id is retried",
+        )
+
+    # ---- phase 2: commit (idempotent) -----------------------------------
+    commit_payload = {
+        "origin_station": station_id,
+        "handoff_id": body.handoff_id,
+    }
+    try:
+        with _client_for(station) as http:
+            _post(http, "/api/inbound/work-handoffs/commit", commit_payload)
+    except ApiError as exc:
+        # Definite 4xx at commit: roll the saga back and restore the origin's
+        # right, then ask the destination to discard its acquired row.
+        with database.transaction() as conn:
+            view = workright_service.abort_handoff(
+                conn, body.handoff_id, f"commit rejected: {exc.message}"
+            )
+        _best_effort_abort_handoff(database, registry, station, commit_payload)
+        return _handoff_response(
+            database,
+            station_id,
+            view,
+            f"destination rejected the handoff at commit: {exc.message}; the right "
+            "stays with this station",
+        )
+    except RemoteOutcomeUnknown as exc:
+        with database.transaction() as conn:
+            view = workright_service.get_handoff(conn, body.handoff_id)
+        return _handoff_response(
+            database,
+            station_id,
+            view,
+            f"commit outcome unknown ({exc.reason}); the handoff stays processing and "
+            "neither station holds the right; retry the same handoff_id",
+        )
+
+    # The destination durably holds the right at next_epoch.  Record success
+    # locally; the origin never grants itself the right again on its own.
+    with database.transaction() as conn:
+        view = workright_service.complete_handoff(conn, body.handoff_id)
+    return _handoff_response(
+        database,
+        station_id,
+        view,
+        "handoff committed: the other station now holds the work right; this station can "
+        "no longer open a prepaid session for this fleet until the right returns",
+    )
+
+
+def _best_effort_abort_handoff(
+    database, registry: StationRegistry, station: Station, payload: dict[str, Any]
+) -> None:
+    """Ask the destination to discard an acquired inbound handoff after rollback.
+
+    A failure here is harmless: the acquired row grants no opening authority
+    (only a commit does), and retrying the original handoff id resumes the saga
+    idempotently.
+    """
+    try:
+        with _client_for(station) as http:
+            _post(http, "/api/inbound/work-handoffs/abort", payload)
+    except (ApiError, RemoteOutcomeUnknown):
+        pass
